@@ -136,6 +136,73 @@ def test_task3_archs():
               f"grads reach E/encoder{'/latents' if mode == 'latent' else ''}")
 
 
+def test_nextlat_loss():
+    """NextLat (arXiv:2511.05963): d=1 loss matches a hand rollout, gradients
+    reach p_psi / encoder E / decoder blocks, and the KL leaves the output
+    head frozen (stop-gradient on the head)."""
+    import torch.nn.functional as F
+    dev = "cuda"
+    cfg = yaml.safe_load(open("config.yaml"))
+    cfg["model"]["n_layers"] = 2
+    cfg["encoder"]["n_layers"] = 2
+    m = ScratchLM(cfg, dev, encoder="transformer", bottleneck="dct",
+                  nextlat=True).to(dev)
+    assert m.ppsi is not None
+
+    # --- d=1 closed-form check on a synthetic hidden-state tensor ---
+    B, n, d = 3, 10, cfg["model"]["d_model"]
+    torch.manual_seed(0)
+    hs = torch.randn(B, n, d, device=dev)
+    ids_in = torch.randint(0, 16384, (B, n), device=dev)
+    lens = torch.tensor([10, 6, 3], device=dev)
+    text_valid = torch.arange(n, device=dev)[None] < lens[:, None]
+    l_nh, l_kl = m._nextlat_loss(hs, ids_in, text_valid, 1)
+    pred = m.ppsi(hs[:, :-1], m.tok_emb(ids_in[:, :-1]))
+    tgt = hs[:, 1:].detach()
+    mask = text_valid[:, 1:]
+    mf = mask.unsqueeze(-1).float()
+    sl1 = F.smooth_l1_loss(pred.float(), tgt.float(), reduction="none")
+    l_nh_ref = (sl1 * mf).sum() / (mf.sum().clamp(min=1.0) * d)
+    assert torch.allclose(l_nh, l_nh_ref, atol=1e-6), (l_nh.item(), l_nh_ref.item())
+    print(f"OK: NextLat d=1 next-h loss matches hand rollout ({l_nh.item():.4f})")
+
+    # --- gradients reach p_psi, encoder E, and decoder blocks ---
+    B, n_max = 4, cfg["data"]["n_max"]
+    ids = torch.randint(0, 16384, (B, 100), device=dev)
+    lens = torch.tensor([40, 100, 32, 77], device=dev)
+    k_pad = 64
+    idx = torch.zeros(B, k_pad, dtype=torch.long, device=dev)
+    valid = torch.zeros(B, k_pad, dtype=torch.bool, device=dev)
+    for j, kj in enumerate([5, 64, 1, 13]):
+        kj = min(kj, int(lens[j]))
+        idx[j, :kj] = torch.arange(kj, device=dev)
+        valid[j, :kj] = True
+    ce, l_nh, l_kl = m(ids, lens, idx, valid, mode="dct", nextlat=cfg["nextlat"])
+    (ce + l_nh + l_kl).backward()
+    assert m.ppsi.layers[0].weight.grad.abs().sum() > 0, "no grad to p_psi"
+    assert m.enc_emb.weight.grad.abs().sum() > 0, "no grad to encoder E"
+    g_blk = sum(p.grad.abs().sum().item() for p in m.blocks.parameters())
+    assert g_blk > 0, "no grad to decoder blocks"
+    print(f"OK: NextLat grads reach p_psi / E / decoder (ce={ce.item():.3f} "
+          f"nh={l_nh.item():.4f} kl={l_kl.item():.4f})")
+
+    # --- KL must leave the output head frozen (stop-gradient) ---
+    m.zero_grad(set_to_none=True)
+    _, _, l_kl2 = m(ids, lens, idx, valid, mode="dct", nextlat=cfg["nextlat"])
+    l_kl2.backward()
+    assert m.head.weight.grad is None or m.head.weight.grad.abs().sum() == 0, \
+        "KL leaked gradient into the (supposedly frozen) output head"
+    assert m.ppsi.layers[0].weight.grad.abs().sum() > 0, "KL gave no grad to p_psi"
+    print("OK: NextLat KL keeps output head frozen, still trains p_psi")
+
+    # --- inference path is unchanged (p_psi unused by generate) ---
+    m.eval()
+    with torch.no_grad():
+        out = m.generate(ids, lens, idx, valid, mode="dct")
+    assert out.shape == (B, 100) and (out[2, 32:] == 0).all()
+    print("OK: NextLat generate() identical (p_psi discarded at inference)")
+
+
 if __name__ == "__main__":
     test_dct_scipy()
     test_reversibility()
@@ -143,4 +210,5 @@ if __name__ == "__main__":
     test_prefix_mask()
     test_model_grads_and_shapes()
     test_task3_archs()
+    test_nextlat_loss()
     print("ALL TESTS PASSED")

@@ -41,6 +41,15 @@ VARIANTS = {
     # doubles as its own fluency scorer
     "enc_dct_k0": {"mode": "dct", "encoder": "transformer",
                    "k_zero_prob": 0.1},
+    # NextLat (arXiv:2511.05963): next-latent prediction auxiliary loss on the
+    # shared decoder. Architecture/inference unchanged; p_psi is training-only.
+    "enc_dct_nextlat": {"mode": "dct", "encoder": "transformer",
+                        "nextlat": True},
+    # NextLat on the learned-latent bottleneck (B). task3 §3.6: B has the
+    # largest teacher-forcing<->free-gen gap, so the most room for a
+    # cascade-robust decoder objective to help.
+    "enc_latent_nextlat": {"mode": "latent", "encoder": "transformer",
+                           "bottleneck": "latent", "nextlat": True},
 }
 
 
@@ -65,8 +74,13 @@ def main():
     vcfg = VARIANTS[args.variant]
     mode = vcfg["mode"]
     arch = {"encoder": vcfg.get("encoder", "none"),
-            "bottleneck": vcfg.get("bottleneck", "dct")}
+            "bottleneck": vcfg.get("bottleneck", "dct"),
+            "nextlat": vcfg.get("nextlat", False)}
     k_zero_prob = vcfg.get("k_zero_prob", 0.0)
+    # NextLat auxiliary-loss config (None disables it; identical CE path otherwise)
+    nlcfg = cfg.get("nextlat", {}) if vcfg.get("nextlat", False) else None
+    lam_nh = nlcfg["lambda_next_h"] if nlcfg else 0.0
+    lam_kl = nlcfg["lambda_kl"] if nlcfg else 0.0
     out_dir = os.path.join("runs", ("sanity_" if args.sanity else "") + args.variant)
     os.makedirs(out_dir, exist_ok=True)
     seed = cfg["seed"]
@@ -140,7 +154,8 @@ def main():
     logf = open(log_path, "a" if start_step else "w", newline="")
     logw = csv.writer(logf)
     if not start_step:
-        logw.writerow(["step", "train_loss", "val_loss", "lr", "sec_per_step"])
+        logw.writerow(["step", "train_loss", "val_loss", "lr", "sec_per_step",
+                       "l_next_h", "l_kl"])
 
     # fixed validation batches (same log-uniform K distribution, seeded)
     vrng = random.Random(seed + 777)
@@ -175,19 +190,27 @@ def main():
                 variant=args.variant, fixed_k=fixed_k, device=device,
                 k_zero_prob=k_zero_prob)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = model(ids, lens, idx, valid, mode=mode)
+                if nlcfg is not None:
+                    ce, l_nh, l_kl = model(ids, lens, idx, valid, mode=mode,
+                                           nextlat=nlcfg)
+                    loss = ce + lam_nh * l_nh + lam_kl * l_kl
+                    nh_val, kl_val = l_nh.item(), l_kl.item()
+                else:
+                    loss = ce = model(ids, lens, idx, valid, mode=mode)
+                    nh_val = kl_val = 0.0
             (loss / accum).backward()
         torch.nn.utils.clip_grad_norm_(params, tcfg["grad_clip"])
         for o in opts:
             o.step()
         for s in scheds:
             s.step()
-        lval = loss.item()
+        lval = ce.item()                                  # CE only -> comparable
         ema = lval if ema is None else 0.98 * ema + 0.02 * lval
 
         if step % tcfg["log_every"] == 0 or step == 1:
             sps = (time.time() - t0) / (step - start_step)
-            print(f"step {step}/{steps} loss {ema:.4f} "
+            aux = f" nh {nh_val:.4f} kl {kl_val:.4f}" if nlcfg else ""
+            print(f"step {step}/{steps} loss {ema:.4f}{aux} "
                   f"lr {scheds[0].get_last_lr()[0]:.2e} {sps:.3f}s/step", flush=True)
 
         if step % tcfg["val_every"] == 0 or step == steps:
@@ -201,13 +224,15 @@ def main():
             model.train()
             sps = (time.time() - t0) / (step - start_step)
             logw.writerow([step, f"{ema:.5f}", f"{vloss:.5f}",
-                           f"{scheds[0].get_last_lr()[0]:.6e}", f"{sps:.3f}"])
+                           f"{scheds[0].get_last_lr()[0]:.6e}", f"{sps:.3f}",
+                           f"{nh_val:.5f}", f"{kl_val:.5f}"])
             logf.flush()
             print(f"  -> val_loss {vloss:.4f}", flush=True)
         elif step % tcfg["log_every"] == 0:
             logw.writerow([step, f"{ema:.5f}", "",
                            f"{scheds[0].get_last_lr()[0]:.6e}",
-                           f"{(time.time() - t0) / (step - start_step):.3f}"])
+                           f"{(time.time() - t0) / (step - start_step):.3f}",
+                           f"{nh_val:.5f}", f"{kl_val:.5f}"])
             logf.flush()
 
         if time.time() - last_ckpt > tcfg["ckpt_every_sec"]:

@@ -1,0 +1,16 @@
+--- enc_dct ---
+# cascade probe: runs/enc_dct  arch={'encoder': 'transformer', 'bottleneck': 'dct'}  mode=dct
+in-domain (n<=64)  K=64: teacher-forced acc 0.996 | free-run acc 0.933 | acc after 1st error 0.260 | 1st error at 92% of length
+OOD                K=64: teacher-forced acc 0.693 | free-run acc 0.406 | acc after 1st error 0.155 | 1st error at 29% of length
+--- enc_dct_nextlat ---
+# cascade probe: runs/enc_dct_nextlat  arch={'encoder': 'transformer', 'bottleneck': 'dct', 'nextlat': True}  mode=dct
+in-domain (n<=64)  K=64: teacher-forced acc 0.983 | free-run acc 0.887 | acc after 1st error 0.423 | 1st error at 82% of length
+OOD                K=64: teacher-forced acc 0.585 | free-run acc 0.368 | acc after 1st error 0.224 | 1st error at 20% of length
+--- enc_latent ---
+# cascade probe: runs/enc_latent  arch={'encoder': 'transformer', 'bottleneck': 'latent'}  mode=latent
+in-domain (n<=64)  K=64: teacher-forced acc 0.993 | free-run acc 0.911 | acc after 1st error 0.097 | 1st error at 90% of length
+OOD                K=64: teacher-forced acc 0.653 | free-run acc 0.232 | acc after 1st error 0.080 | 1st error at 16% of length
+--- enc_latent_nextlat ---
+# cascade probe: runs/enc_latent_nextlat  arch={'encoder': 'transformer', 'bottleneck': 'latent', 'nextlat': True}  mode=latent
+in-domain (n<=64)  K=64: teacher-forced acc 0.955 | free-run acc 0.854 | acc after 1st error 0.413 | 1st error at 76% of length
+OOD                K=64: teacher-forced acc 0.511 | free-run acc 0.228 | acc after 1st error 0.092 | 1st error at 15% of length

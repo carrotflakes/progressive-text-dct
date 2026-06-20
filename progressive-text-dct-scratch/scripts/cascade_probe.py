@@ -8,6 +8,7 @@ on OOD probe texts and an in-domain test sample.
 Run: ../.venv/bin/python scripts/cascade_probe.py
 """
 
+import argparse
 import sys
 
 import numpy as np
@@ -21,7 +22,7 @@ from tokenizer import load_tokenizer  # noqa: E402
 from ood_probe import OOD_TEXTS  # noqa: E402
 
 
-def probe(model, texts_ids, device, n_max, k=64):
+def probe(model, texts_ids, device, n_max, k=64, mode="dct"):
     tf_acc, fr_acc, pre_err, post_err, first_err = [], [], [], [], []
     for ids_list in texts_ids:
         n = len(ids_list)
@@ -32,9 +33,9 @@ def probe(model, texts_ids, device, n_max, k=64):
         idx = torch.arange(ke, device=device).unsqueeze(0)
         valid = torch.ones(1, ke, dtype=torch.bool, device=device)
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            _, logits = model(ids[:, :n], lens, idx, valid, mode="dct",
+            _, logits = model(ids[:, :n], lens, idx, valid, mode=mode,
                               return_logits=True)
-            gen = model.generate(ids, lens, idx, valid, mode="dct")
+            gen = model.generate(ids, lens, idx, valid, mode=mode)
         tf_pred = logits[0].float().argmax(-1)
         gt = ids[0, :n]
         tf_match = (tf_pred == gt)
@@ -57,23 +58,29 @@ def probe(model, texts_ids, device, n_max, k=64):
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", default="runs/enc_dct",
+                    help="run dir containing ckpt.pt")
+    args = ap.parse_args()
     cfg = yaml.safe_load(open("config.yaml"))
     device = "cuda"
     torch.set_float32_matmul_precision("high")
     tok = load_tokenizer(cfg)
     n_max = cfg["data"]["n_max"]
-    ck = torch.load("runs/enc_dct/ckpt.pt", map_location=device,
+    ck = torch.load(f"{args.run}/ckpt.pt", map_location=device,
                     weights_only=False)
     model = ScratchLM(cfg, device, **ck["arch"]).to(device)
     model.load_state_dict(ck["model"])
     model.eval()
+    mode = ck.get("mode", "dct")
+    print(f"# cascade probe: {args.run}  arch={ck['arch']}  mode={mode}")
 
     ood_ids = [tok.encode(t).ids[:n_max] for t in OOD_TEXTS]
     store = ChunkStore(prepare_chunks(cfg, tok)["test"])
     ind_ids = [store.get(i).tolist() for i in range(64) if len(store.get(i)) <= 64]
 
     for name, tids in (("in-domain (n<=64)", ind_ids), ("OOD", ood_ids)):
-        tf, fr, post, fe = probe(model, tids, device, n_max)
+        tf, fr, post, fe = probe(model, tids, device, n_max, mode=mode)
         print(f"{name:18s} K=64: teacher-forced acc {tf:.3f} | free-run acc "
               f"{fr:.3f} | acc after 1st error {post:.3f} | "
               f"1st error at {fe*100:.0f}% of length")

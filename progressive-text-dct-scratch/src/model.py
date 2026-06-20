@@ -122,6 +122,36 @@ class CrossBlock(nn.Module):
         return lat + self.ff2(F.gelu(self.ff1(self.ln_f(lat))))
 
 
+class LatentDynamics(nn.Module):
+    """NextLat latent transition model p_psi (arXiv:2511.05963, App. C / Eq. 9).
+
+    Predicts the next hidden state from (h_t, emb(X_{t+1})) as a residual delta:
+        h_hat_{t+1} = h_t + MLP(LayerNorm([h_t ; emb(X_{t+1})])).
+    A 3-layer GELU MLP; the final (residual-output) layer gets a small-std
+    init so the initial map is close to the identity (h_hat ~= h_t) for stable
+    early training, while still letting gradients reach every MLP layer.
+    """
+
+    def __init__(self, d, hidden, n_layers=3):
+        super().__init__()
+        self.ln = nn.LayerNorm(2 * d)
+        dims = [2 * d] + [hidden] * (n_layers - 1) + [d]
+        self.layers = nn.ModuleList(
+            nn.Linear(dims[i], dims[i + 1]) for i in range(n_layers))
+        nn.init.normal_(self.layers[-1].weight,
+                        std=0.02 / math.sqrt(2 * n_layers))
+        nn.init.zeros_(self.layers[-1].bias)
+
+    def forward(self, h, tok_emb):
+        """h, tok_emb: (..., d). Returns predicted next hidden state (..., d)."""
+        x = self.ln(torch.cat([h, tok_emb], dim=-1))
+        for i, lin in enumerate(self.layers):
+            x = lin(x)
+            if i < len(self.layers) - 1:
+                x = F.gelu(x)
+        return h + x
+
+
 class ScratchLM(nn.Module):
     """Decoder transformer + all conditioning embeddings + encoder table E.
 
@@ -130,7 +160,8 @@ class ScratchLM(nn.Module):
     (`bottleneck="latent"`, mode="latent") instead of DCT.
     """
 
-    def __init__(self, cfg, device, encoder="none", bottleneck="dct"):
+    def __init__(self, cfg, device, encoder="none", bottleneck="dct",
+                 nextlat=False):
         super().__init__()
         V = cfg["tokenizer"]["vocab_size"]
         d_emb = cfg["compress"]["d_emb"]
@@ -139,7 +170,8 @@ class ScratchLM(nn.Module):
         self.n_max = cfg["data"]["n_max"]
         self.k_max = cfg["compress"]["k_max"]
         self.d_emb = d_emb
-        self.arch = {"encoder": encoder, "bottleneck": bottleneck}
+        self.arch = {"encoder": encoder, "bottleneck": bottleneck,
+                     "nextlat": nextlat}
 
         # --- encoder side (the compressed representation lives here) ---
         self.enc_emb = nn.Embedding(V, d_emb)            # E, trained end-to-end
@@ -170,6 +202,14 @@ class ScratchLM(nn.Module):
             for _ in range(m["n_layers"]))
         self.ln_f = nn.LayerNorm(d)
         self.head = nn.Linear(d, V, bias=False)
+
+        # --- NextLat latent dynamics model p_psi (training-only) ---
+        if nextlat:
+            nlcfg = cfg.get("nextlat", {})
+            self.ppsi = LatentDynamics(d, nlcfg.get("mlp_hidden", 2048),
+                                       nlcfg.get("mlp_layers", 3))
+        else:
+            self.ppsi = None
 
         for mod in self.modules():
             if isinstance(mod, nn.Embedding):
@@ -253,8 +293,12 @@ class ScratchLM(nn.Module):
     # ---------------- training forward ----------------
 
     def forward(self, ids, lens, idx, idx_valid, mode="dct",
-                return_logits=False):
-        """Teacher-forced CE loss. ids (B, n_max) padded with -1 -> masked."""
+                return_logits=False, nextlat=None):
+        """Teacher-forced CE loss. ids (B, n_max) padded with -1 -> masked.
+
+        If `nextlat` is a config dict, additionally returns the NextLat
+        auxiliary losses as (ce, l_next_h, l_kl); otherwise returns the CE
+        scalar (or (loss, logits) when return_logits)."""
         B = ids.shape[0]
         dev = ids.device
         n_pad = int(lens.max().item())
@@ -278,9 +322,58 @@ class ScratchLM(nn.Module):
         labels = torch.where(text_valid, ids_in, torch.full_like(ids_in, -100))
         loss = F.cross_entropy(logits.float().flatten(0, 1), labels.flatten(),
                                ignore_index=-100)
+        if nextlat is not None:
+            l_nh, l_kl = self._nextlat_loss(hs, ids_in, text_valid,
+                                            int(nextlat.get("d", 1)))
+            return loss, l_nh, l_kl
         if return_logits:
             return loss, logits
         return loss
+
+    # ---------------- NextLat auxiliary loss ----------------
+
+    def _nextlat_loss(self, hs, ids_in, text_valid, d):
+        """NextLat next-latent prediction losses (arXiv:2511.05963, Eqs. 3-4).
+
+        hs (B, n, d): pre-logit hidden states h_t (= ln_f outputs), where the
+        transition h_t -> h_{t+1} consumes token X_{t+1} = ids_in[:, t].
+        Recursively rolls out p_psi over a d-step horizon (teacher-forced
+        tokens) and supervises every intermediate prediction against the
+        stop-gradient target h_{t+i}; a complementary KL distils the frozen
+        output head's token distribution onto the predicted states.
+        Returns (l_next_h, l_kl)."""
+        n = hs.shape[1]
+        emb_all = self.tok_emb(ids_in)                 # (B, n, d): emb(X_{t+1})
+        W = self.head.weight.detach()                  # frozen head (no bias)
+        hs_tgt = hs.detach()                            # sg[h] for targets
+        state = hs                                     # rollout state, aligned to start index j
+        l_nh = state.new_zeros(())
+        l_kl = state.new_zeros(())
+        steps = 0
+        for i in range(1, d + 1):
+            J = n - i
+            if J <= 0:
+                break
+            pred = self.ppsi(state[:, :J], emb_all[:, i - 1 : i - 1 + J])
+            target = hs_tgt[:, i : i + J]              # sg[h_{j+i}]
+            m = text_valid[:, i : i + J]               # target position valid
+            mf = m.unsqueeze(-1).float()
+            denom = mf.sum().clamp(min=1.0)
+            # next-h: Smooth L1 to the stop-gradient target
+            sl1 = F.smooth_l1_loss(pred.float(), target.float(),
+                                   reduction="none")
+            l_nh = l_nh + (sl1 * mf).sum() / (denom * pred.shape[-1])
+            # KL: align frozen-head distributions (grad flows pred -> p_psi)
+            logp_pred = F.log_softmax((pred.float() @ W.float().t()), dim=-1)
+            logp_tgt = F.log_softmax((target.float() @ W.float().t()), dim=-1)
+            p_tgt = logp_tgt.exp()
+            kl = (p_tgt * (logp_tgt - logp_pred)).sum(-1)    # KL(p_tgt || p_pred)
+            l_kl = l_kl + (kl * m.float()).sum() / denom
+            state = pred                               # advance rollout
+            steps += 1
+        if steps == 0:                                 # too-short batch (n==1)
+            return l_nh, l_kl
+        return l_nh / steps, l_kl / steps
 
     # ---------------- generation (greedy, KV cache) ----------------
 

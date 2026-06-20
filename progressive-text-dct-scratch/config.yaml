@@ -34,6 +34,13 @@ encoder:                     # task3: optional bidirectional contextualizer
   n_latents: 64              # learned latent queries (enc_latent)
   cross_blocks: 2            # Perceiver-style latent update blocks
 
+nextlat:                     # NextLat (arXiv:2511.05963) auxiliary loss (enc_dct_nextlat)
+  d: 2                       # rollout horizon for next-latent prediction
+  lambda_next_h: 1.0         # weight of Smooth L1 next-hidden-state loss
+  lambda_kl: 1.0             # weight of frozen-head KL distillation loss
+  mlp_hidden: 2048           # p_psi MLP hidden dim (TinyStories config)
+  mlp_layers: 3              # p_psi MLP depth
+
 train:
   steps: 100000              # spec baseline; may be uniformly scaled down (report it)
   micro_batch_size: 64
